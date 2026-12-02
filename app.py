@@ -1,395 +1,539 @@
-"""Rubric Coach — web app for Render (EDUC 6192 Course Project, Zijia Luo).
+"""Rubric Coach dashboard. Local, persistent, two-role course prototype."""
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+from contextlib import contextmanager
+import base64
+import csv
+import hashlib
+import hmac
+import io
+import json
+import math
+import os
+import secrets
+import sys
+import sqlite3
+import tempfile
+import threading
+import time
+from urllib.parse import urlparse
 
-Same grading workflow as the Rubric_Coach_V3 notebook. API requests happen only on
-"Organize rubric" and "Grade all answers". Settings come from environment variables:
-  OPENAI_API_KEY        required, set as a secret in Render
-  ACCESS_CODE           optional; if set, users must enter it before using the API
-  DAILY_REQUEST_LIMIT   optional, default 200 API requests per day
-"""
-import os, sys, csv, json, hmac, tempfile
-from datetime import date
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
-import gradio as gr
-from openai import OpenAI
+from grading_core import parse_rubric, grade_answer, quote_found, MAX_ANSWER_CHARS, run_records
+from examples import EXAMPLES
+from rubric_editor import editor_to_text, text_to_editor, import_rubric, RubricError
 
-from grading_core import *          # noqa: F401,F403  (grading logic)
-from examples import EXAMPLES, RUBRIC_FORMAT_HELP
-from file_reader import read_document, SUPPORTED_TYPES
-
-ACCESS_CODE = os.environ.get("ACCESS_CODE", "").strip()
-DAILY_REQUEST_LIMIT = int(os.environ.get("DAILY_REQUEST_LIMIT", "200"))
-MAX_BATCH = 40            # answers per "Grade all answers" click
-PARALLEL_REQUESTS = 4
-_web_lock = Lock()
-_usage = {"day": date.today().isoformat(), "count": 0}
-
-
-def _code_ok(code):
-    if not ACCESS_CODE:
-        return True
-    return isinstance(code, str) and hmac.compare_digest(code.strip(), ACCESS_CODE)
-
-
-CODE_MESSAGE = "Enter the access code at the top of the page (ask the presenter). No API call made."
-
-
-def _log(record):
-    """Write each run to the Render logs (no prompt, no key) as evaluation evidence."""
-    fields = ("run_id", "timestamp_utc", "version", "model", "api_called",
-              "status", "response_id", "api_status", "usage", "error_type")
-    safe = {k: record[k] for k in fields if k in record}
-    print("RUBRIC_COACH_RECORD " + json.dumps(safe, ensure_ascii=False, default=str), flush=True)
-
-EVIDENCE_LABELS = {"FOUND": "✓ found in answer", "NOT_FOUND": "⚠ not in answer",
-                   "NO_QUOTE": "no quote", "MISSING": "⚠ missing", "TOO_LONG": "⚠ over 30 words"}
-STATUS_LABELS = {"NO_AUTOMATIC_REVIEW_FLAGS": "Checks passed", "REVIEW_REQUIRED": "Teacher review required",
-                 "BASELINE_UNVALIDATED": "Baseline output: unvalidated",
-                 "INPUT_REQUIRED": "Not graded: input problem", "API_ERROR": "Not graded: API error",
-                 "API_OUTPUT_INCOMPLETE": "Not graded: incomplete response", "FILE_ERROR": "Not graded: file problem"}
-
-EXAMPLE_CHOICES = {}
-for _task_name, _ex in EXAMPLES.items():
-    EXAMPLE_CHOICES[f"{_task_name} — all sample answers"] = (_task_name, None)
+ROOT = Path(__file__).resolve().parent
+DB_PATH = Path(os.environ.get('RUBRIC_DB_PATH', str(ROOT / 'data' / 'rubric-coach.sqlite3')))
+SESSIONS = {}
+SESSION_LOCK = threading.Lock()
+AI_LOCK = threading.Lock()
+AI_USAGE = {'day': '', 'count': 0}
+LOGIN_ATTEMPTS = {}
+PASSWORD = os.environ.get('DEMO_PASSWORD', 'learn-together')
 
 
-def _reserve(n):
-    with _web_lock:
-        today = date.today().isoformat()
-        if _usage["day"] != today:
-            _usage.update(day=today, count=0)
-        if _usage["count"] + n > DAILY_REQUEST_LIMIT:
-            return False
-        _usage["count"] += n
-        return True
+def now():
+    return datetime.now(timezone.utc).isoformat()
 
 
-def _client():
-    key = os.environ.get("OPENAI_API_KEY")
-    if not key:
-        raise ValueError("Missing key")
-    return OpenAI(api_key=key, timeout=90.0, max_retries=0)
-
-
-# ---------- Step 1 and 2: task and rubric ----------
-def load_task_file(path, current):
-    if not path:
-        return current, "Ready."
-    doc = read_document(path)
-    if doc["error"]:
-        return current, f"{doc['name']}: {doc['error']}"
-    return doc["text"], f"Loaded the task from {doc['name']}."
-
-
-def load_rubric_file(path, current):
-    if not path:
-        return current, "Ready."
-    doc = read_document(path)
-    if doc["error"]:
-        return current, f"{doc['name']}: {doc['error']}"
-    return doc["text"], f"Loaded your rubric from {doc['name']}. Click Organize rubric to convert it."
-
-
-def organize_click(raw_rubric, task, current_structured, code):
-    if not isinstance(raw_rubric, str) or not raw_rubric.strip():
-        return current_structured, "Paste or upload your rubric first. No API call made.", []
-    if parse_rubric(raw_rubric)["criteria"] and not parse_rubric(raw_rubric)["errors"]:
-        status, rows = preview_rubric(raw_rubric)
-        return raw_rubric, "Your rubric is already in the required format. " + status, rows
-    identifiers = privacy_issues(raw_rubric) + privacy_issues(task)
-    if identifiers:
-        return current_structured, " | ".join(identifiers) + " No API call made.", []
-    preserved = organize_maximum_only(raw_rubric)
-    if preserved is not None:
-        status, rows = preview_rubric(preserved)
-        return preserved, "No scoring descriptions were invented. Add descriptors and resolve TEACHER CHECK before grading. " + status, rows
-    if not _code_ok(code):
-        return current_structured, CODE_MESSAGE, []
-    if not _reserve(1):
-        return current_structured, "The app has reached today's request limit. Please try again tomorrow.", []
+@contextmanager
+def connect():
+    db = sqlite3.connect(DB_PATH, timeout=15)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys=ON')
     try:
-        client = _client()
-    except Exception:
-        return current_structured, "The app is not configured yet (missing API key). Please tell the presenter.", []
-    try:
-        rec = organize_rubric(raw_rubric, task, client)
+        with db:
+            yield db
     finally:
-        client.close()
-    if not rec["rubric_text"]:
-        return current_structured, "Could not organize the rubric: " + " | ".join(rec["issues"]), []
-    status, rows = preview_rubric(rec["rubric_text"])
-    note = (" Please check: " + " | ".join(rec["issues"])) if rec["issues"] else ""
-    return (rec["rubric_text"], "Organized. Read it carefully and edit anything that is wrong before grading."
-            + note + " " + status, rows)
+        db.close()
 
 
-def preview_rubric(rubric_text):
-    rubric = parse_rubric(rubric_text)
-    rows = [[c["name"], fmt_allowed(c["allowed"]), c["max"]] for c in rubric["criteria"] if c["allowed"]]
-    if rubric["errors"]:
-        return "Please fix the rubric: " + " | ".join(rubric["errors"]), rows
-    total = sum(c["max"] for c in rubric["criteria"])
-    return f"Rubric OK: {len(rubric['criteria'])} criteria, maximum total {total:g} points.", rows
+def password_hash(value, salt):
+    return hashlib.scrypt(value.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
 
 
-# ---------- Step 3: answers ----------
-def load_example(choice, task, raw_rubric, rubric_text, files, pasted):
-    if choice not in EXAMPLE_CHOICES:
-        return task, raw_rubric, rubric_text, files, pasted
-    task_name, _ = EXAMPLE_CHOICES[choice]
-    ex = EXAMPLES[task_name]
-    folder = tempfile.mkdtemp(prefix="examples_")
-    paths = []
-    for answer_name, text in ex["answers"].items():
-        p = os.path.join(folder, answer_name.replace(" ", "_") + ".txt")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(text)
-        paths.append(p)
-    return ex["task"], ex["rubric"], ex["rubric"], paths, ""
+def require(condition, message, status=400):
+    if not condition:
+        raise Problem(status, message)
 
 
-def _collect_answers(files, pasted):
-    items = []
-    for path in files or []:
-        doc = read_document(path)
-        items.append(doc)
-    if isinstance(pasted, str) and pasted.strip():
-        items.append({"name": "Pasted answer", "text": pasted.strip(), "error": None})
-    # make names unique
-    seen = set()
-    for it in items:
-        base = it["name"]
-        name, suffix = base, 2
-        while name in seen:
-            name = f"{base} ({suffix})"
-            suffix += 1
-        it["name"] = name
-        seen.add(name)
-        identifiers = privacy_issues(base)
-        if identifiers and not it["error"]:
-            it["error"] = identifiers[0]
-    return items
+class Problem(Exception):
+    def __init__(self, status, message):
+        self.status, self.message = status, message
 
 
-# ---------- Grading ----------
-def _detail(entry, criteria):
-    rec = entry.get("record") or {}
-    parsed = rec.get("parsed_result") if isinstance(rec.get("parsed_result"), dict) else {}
-    scores = parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {}
-    feedback = parsed.get("feedback") if isinstance(parsed.get("feedback"), dict) else {}
-    evidence = parsed.get("evidence") if isinstance(parsed.get("evidence"), dict) else {}
-    ev_check = rec.get("evidence_check") or {}
-    rows = [[c["name"], str(scores.get(c["id"], "—")), c["max"], EVIDENCE_LABELS.get(ev_check.get(c["id"]), "—")]
-            for c in criteria] if scores else []
-    blocks = []
-    for c in criteria:
-        if not feedback:
-            break
-        text = f"{c['name']}\n{feedback.get(c['id'], 'No feedback returned.')}"
-        q = evidence.get(c["id"])
-        if isinstance(q, str) and q.strip():
-            text += f"\nStudent's words: \"{q.strip()}\" [{EVIDENCE_LABELS.get(ev_check.get(c['id']), 'not checked')}]"
-        blocks.append(text)
-    details = "\n\n".join(blocks)
-    if rec.get("purpose") == "same_model_baseline":
-        details = "BASELINE OUTPUT - no automatic output checks; evaluator review required.\n\n" + (rec.get("raw_output") or "")
-    issues = rec.get("issues") or ([entry["error"]] if entry.get("error") else [])
-    if issues:
-        details += "\n\nChecks: " + " | ".join(issues)
-    if rec.get("review_reason"):
-        details += "\n\nReview note: " + rec["review_reason"]
-    shown = {k: v for k, v in rec.items() if k not in ("prompt", "task", "rubric_text")}
-    return rows, details.strip(), shown
+def text_field(data, key, limit, required=True):
+    value = data.get(key, '')
+    require(isinstance(value, str), f'{key} must be text.')
+    value = value.strip()
+    require(not required or bool(value), f'Please fill in {key.replace("_", " ")}.')
+    require(len(value) <= limit, f'{key.replace("_", " ")} must be at most {limit:,} characters.')
+    return value
 
 
-def _write_csv(results, criteria):
-    path = os.path.join(tempfile.mkdtemp(prefix="results_"), "rubric_coach_results.csv")
-    def safe_cell(value):
-        if isinstance(value, str) and value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
-            return "'" + value
-        return value
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        class SafeWriter:
-            def __init__(self, stream):
-                self.writer = csv.writer(stream)
-            def writerow(self, row):
-                self.writer.writerow([safe_cell(cell) for cell in row])
-        w = SafeWriter(f)
-        w.writerow(["Answer file", "Status", "Suggested total", "Maximum"]
-                   + [f"{c['name']} score" for c in criteria]
-                   + [f"{c['name']} evidence check" for c in criteria]
-                   + [f"{c['name']} feedback" for c in criteria] + ["Automatic checks", "Review note"])
-        for e in results:
-            rec = e.get("record") or {}
-            parsed = rec.get("parsed_result") if isinstance(rec.get("parsed_result"), dict) else {}
-            scores = parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {}
-            fb = parsed.get("feedback") if isinstance(parsed.get("feedback"), dict) else {}
-            ev = rec.get("evidence_check") or {}
-            total = rec.get("total")
-            w.writerow([e["name"], STATUS_LABELS.get(e["status"], e["status"]),
-                        "" if total is None else f"{total:g}", "" if not criteria else f"{sum(c['max'] for c in criteria):g}"]
-                       + [scores.get(c["id"], "") for c in criteria]
-                       + [EVIDENCE_LABELS.get(ev.get(c["id"]), "") for c in criteria]
-                       + [fb.get(c["id"], "") for c in criteria]
-                       + [" | ".join(rec.get("issues") or ([e["error"]] if e.get("error") else [])),
-                          rec.get("review_reason") or ""])
-    return path
+def init_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with connect() as db:
+        db.executescript('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
+            role TEXT NOT NULL, salt TEXT NOT NULL, password TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS assignments (
+            id INTEGER PRIMARY KEY, title TEXT NOT NULL, task TEXT NOT NULL, rubric TEXT NOT NULL,
+            due TEXT NOT NULL, created TEXT NOT NULL, teacher_id INTEGER NOT NULL REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS submissions (
+            id INTEGER PRIMARY KEY, assignment_id INTEGER NOT NULL REFERENCES assignments(id),
+            student_id INTEGER NOT NULL REFERENCES users(id), attempt INTEGER NOT NULL,
+            answer TEXT NOT NULL, reflection TEXT NOT NULL, created TEXT NOT NULL,
+            draft TEXT, review TEXT, published TEXT,
+            UNIQUE(assignment_id, student_id, attempt));
+        CREATE TABLE IF NOT EXISTS review_history (
+            id INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL REFERENCES submissions(id),
+            version INTEGER NOT NULL, review TEXT NOT NULL, reason TEXT NOT NULL,
+            changed_by INTEGER NOT NULL REFERENCES users(id), changed_at TEXT NOT NULL,
+            UNIQUE(submission_id,version));
+        CREATE TABLE IF NOT EXISTS activity (
+            id INTEGER PRIMARY KEY, actor INTEGER REFERENCES users(id), kind TEXT NOT NULL,
+            assignment_id INTEGER REFERENCES assignments(id), created TEXT NOT NULL);
+        ''')
+        # Add a published baseline for older databases without modifying any grades.
+        db.execute('''INSERT OR IGNORE INTO review_history(submission_id,version,review,reason,changed_by,changed_at)
+            SELECT s.id,1,s.review,'Initial publication',a.teacher_id,s.published
+            FROM submissions s JOIN assignments a ON a.id=s.assignment_id
+            WHERE s.published IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM review_history h WHERE h.submission_id=s.id)''')
+        if db.execute('SELECT count(*) FROM users').fetchone()[0]:
+            return
+        for uid, name, email, role in [
+            (1, 'Zijia Luo', 'teacher@rubric.local', 'teacher'),
+            (2, 'Maya Chen', 'maya@rubric.local', 'student'),
+            (3, 'Leo Martinez', 'leo@rubric.local', 'student'),
+            (4, 'Ava Wilson', 'ava@rubric.local', 'student'),
+            (5, 'Noah Kim', 'noah@rubric.local', 'student')]:
+            salt = secrets.token_hex(16)
+            db.execute('INSERT INTO users VALUES (?,?,?,?,?,?)', (uid, name, email, role, salt, password_hash(PASSWORD, salt)))
+        ex = next(iter(EXAMPLES.values()))
+        due = (datetime.now(timezone.utc) + timedelta(days=7)).date().isoformat()
+        db.execute('INSERT INTO assignments VALUES (1,?,?,?,?,?,1)', ('Budget-to-actual analysis', ex['task'], ex['rubric'], due, now()))
+        db.execute('INSERT INTO submissions VALUES (1,1,2,1,?,?,?,NULL,NULL,NULL)', (ex['answers']['Flawed answer'], '', now()))
+        feedback = [
+            {'criterion':'c1','score':1.5,'feedback':'Budgeted profit and the revenue variance are correct. Actual profit is $15,000, not $25,000; check the expense variance and profit shortfall.', 'evidence':'actual profit was $25,000', 'task':'Recalculate actual profit, the expense variance, and the total profit shortfall.'},
+            {'criterion':'c2','score':1,'feedback':'You identify lower revenue, but also explain how higher expenses affect profit.', 'evidence':'Revenue was $10,000 below budget.', 'task':'Explain how both revenue and expenses contributed to the profit shortfall.'},
+            {'criterion':'c3','score':0,'feedback':'The figures do not establish why revenue fell. Avoid presenting an assumed cause as a fact.', 'evidence':'Revenue fell because the sales team was lazy.', 'task':'Replace the unsupported claim with a possible cause and state what is unknown.'},
+            {'criterion':'c4','score':1,'feedback':'Checking the finances is a starting point. Specify the information you would compare.', 'evidence':'The company should check its finances.', 'task':'Name the sales or expense data you would examine and what it would help explain.'}
+        ]
+        review = {'criteria':feedback, 'overall':'You have a useful starting point. Focus on accurate calculations and separating evidence from assumptions.', 'resolutions':{}, 'source':'Illustrative teacher feedback — seeded demo', 'updated':now()}
+        db.execute('UPDATE submissions SET review=?,published=? WHERE id=1', (json.dumps(review), now()))
+        db.execute('INSERT INTO submissions VALUES (2,1,3,1,?,?,?,NULL,NULL,NULL)', (ex['answers']['Complete answer'], '', now()))
+        db.execute('INSERT INTO submissions VALUES (3,1,4,1,?,?,?,NULL,?,?)', (ex['answers']['Flawed answer'], '', now(), json.dumps(review), now()))
+        db.execute('INSERT INTO submissions VALUES (4,1,4,2,?,?,?,NULL,NULL,NULL)', (ex['answers']['Complete answer'], 'I recalculated actual profit and replaced the unsupported claim with a possibility. I added a comparison of sales volumes and prices.', now()))
+        db.execute('INSERT INTO activity(actor,kind,assignment_id,created) VALUES (1,?,?,?)', ('Demo classroom created',1,now()))
+        for submission in db.execute('SELECT id,review,published FROM submissions WHERE published IS NOT NULL').fetchall():
+            db.execute('INSERT INTO review_history(submission_id,version,review,reason,changed_by,changed_at) VALUES (?,1,?,?,1,?)',
+                       (submission['id'],submission['review'],'Initial publication',submission['published']))
 
 
-def grade_all(task, rubric_text, files, pasted, code, baseline=False, progress=gr.Progress()):
-    empty = ([], gr.Dropdown(choices=[], value=None), [], "", {}, None, {"results": [], "criteria": []})
-    setup = validate_inputs(task, rubric_text, "placeholder answer")
-    if not setup["valid"]:
-        return ("Please fix before grading (no API call made): " + " | ".join(setup["issues"]),) + empty
-    criteria = setup["rubric"]["criteria"]
-    items = _collect_answers(files, pasted)
-    if not items:
-        return ("Upload at least one student answer file or paste an answer. No API call made.",) + empty
-    if len(items) > MAX_BATCH:
-        return (f"Please grade at most {MAX_BATCH} answers at a time (you added {len(items)}).",) + empty
-    gradable = [it for it in items if not it["error"]]
-    if gradable and not _code_ok(code):
-        return (CODE_MESSAGE,) + empty
-    if gradable and not _reserve(len(gradable)):
-        return ("Grading these answers would exceed the app's daily request limit. "
-                "Please grade fewer answers or try again tomorrow.",) + empty
-    client = None
-    if gradable:
+def assignment_record(row):
+    item = dict(row)
+    rubric = parse_rubric(item['rubric'])
+    item['criteria'] = rubric['criteria']
+    item['rubric_notes'] = rubric['notes']
+    item['max_total'] = sum(c['max'] for c in rubric['criteria'])
+    return item
+
+
+def submission_record(row, teacher):
+    item = dict(row)
+    for key in ('draft', 'review'):
+        item[key] = json.loads(item[key]) if item[key] else None
+    if not teacher:
+        item.pop('draft', None)
+        if not item['published']:
+            item['review'] = None
+    item['total'] = sum(c['score'] for c in item['review']['criteria']) if item['review'] and item['published'] else None
+    return item
+
+
+def state(user):
+    teacher = user['role'] == 'teacher'
+    with connect() as db:
+        assignments = [assignment_record(a) for a in db.execute('SELECT * FROM assignments ORDER BY id DESC')]
+        sql = 'SELECT s.*, u.name AS student_name FROM submissions s JOIN users u ON u.id=s.student_id'
+        rows = db.execute(sql + (' ORDER BY s.id' if teacher else ' WHERE s.student_id=? ORDER BY s.id'), () if teacher else (user['id'],))
+        submissions = [submission_record(r, teacher) for r in rows]
+        for item in submissions:
+            item['history'] = []
+            if item['published']:
+                for h in db.execute('SELECT h.*,u.name AS teacher_name FROM review_history h JOIN users u ON u.id=h.changed_by WHERE submission_id=? ORDER BY version DESC',(item['id'],)):
+                    record=dict(h)
+                    record['review']=json.loads(record['review'])
+                    record['total']=sum(c['score'] for c in record['review']['criteria'])
+                    item['history'].append(record)
+            later=db.execute('SELECT 1 FROM submissions WHERE assignment_id=? AND student_id=? AND attempt>?',(item['assignment_id'],item['student_id'],item['attempt'])).fetchone()
+            item['revision_tasks_locked']=bool(later)
+        roster = [dict(u) for u in db.execute("SELECT id,name,email FROM users WHERE role='student' ORDER BY name")] if teacher else []
+    return {'user':user, 'assignments':assignments, 'submissions':submissions, 'roster':roster,
+            'ai_available':bool(os.environ.get('OPENAI_API_KEY')), 'demo':True,
+            'templates':assignment_templates() if teacher else []}
+
+
+def assignment_templates():
+    return [{'id':str(i), 'title':title, 'subject':subject, 'task':example['task'], 'rubric':example['rubric'], 'editor':text_to_editor(example['rubric'])}
+            for i, ((_, example), title, subject) in enumerate(zip(EXAMPLES.items(),
+                ['Budget-to-actual analysis', 'Why does ice float?'], ['Business', 'Science']))]
+
+
+def request_origin_allowed(origin, host):
+    """A configured public URL is the trusted browser origin behind an HTTPS proxy."""
+    if not origin:
+        return True
+    public = os.environ.get('PUBLIC_ORIGIN', '').strip().rstrip('/')
+    return origin == (public or 'http://' + host)
+
+
+def session_cookie(token, max_age):
+    secure = '; Secure' if os.environ.get('PUBLIC_ORIGIN', '').strip().startswith('https://') else ''
+    return f'rc_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}'
+
+
+def get_submission(db, sid):
+    row = db.execute('SELECT s.*, a.task, a.rubric FROM submissions s JOIN assignments a ON a.id=s.assignment_id WHERE s.id=?', (sid,)).fetchone()
+    require(row is not None, 'Submission not found.', 404)
+    return row
+
+
+def validate_review(data, row, db, publish, enforce_tasks=True):
+    criteria = parse_rubric(row['rubric'])['criteria']
+    given = data.get('criteria')
+    require(isinstance(given, list) and len(given) == len(criteria), 'Review every rubric criterion.')
+    require(all(isinstance(x, dict) for x in given), 'Invalid review.')
+    require([x.get('criterion') for x in given] == [c['id'] for c in criteria], 'Rubric criteria do not match.')
+    cleaned = []
+    for c, entry in zip(criteria, given):
+        score = entry.get('score')
+        require((not publish and score is None) or (type(score) in (int,float) and math.isfinite(score) and score in c['allowed']), f'Choose an allowed score for {c["name"]}.')
+        feedback = text_field(entry, 'feedback', 3000, publish)
+        evidence = text_field(entry, 'evidence', 2000, False)
+        task = text_field(entry, 'task', 1500, False)
+        require(len(evidence.split()) <= 30, f'{c["name"]}: keep evidence to 30 words or fewer.')
+        require(not publish or score == min(c['allowed']) or bool(evidence), f'{c["name"]}: add a supporting quote for a score above the minimum.')
+        require(not evidence or quote_found(evidence, row['answer']), f'{c["name"]}: evidence must be copied from this submission.')
+        require(not publish or not enforce_tasks or score == c['max'] or bool(task), f'{c["name"]}: add an actionable revision task for this score.')
+        cleaned.append({'criterion':c['id'], 'score':score, 'feedback':feedback, 'evidence':evidence, 'task':task})
+    resolutions = data.get('resolutions', {})
+    require(isinstance(resolutions, dict), 'Invalid revision checks.')
+    allowed = {'resolved','partial','unresolved'}
+    expected = []
+    if row['attempt'] == 2:
+        old = db.execute('SELECT review FROM submissions WHERE assignment_id=? AND student_id=? AND attempt=1 AND published IS NOT NULL', (row['assignment_id'],row['student_id'])).fetchone()
+        require(old is not None, 'The first review is missing.',409)
+        expected = [c['criterion'] for c in json.loads(old['review'])['criteria'] if c['task']]
+    require(set(resolutions) == set(expected) and all(v in (allowed if publish else allowed | {''}) for v in resolutions.values()), 'Check each previous revision task before saving.')
+    return {'criteria':cleaned, 'overall':text_field(data,'overall',4000,False), 'resolutions':resolutions, 'source':'Teacher reviewed', 'updated':now()}
+
+
+def rubric_input(data):
+    if 'editor' in data:
+        return editor_to_text(data['editor'])
+    return text_field(data,'rubric',8000)
+
+
+def mutate(path, data, user):
+    if path == '/api/import-rubric':
+        require(user['role'] == 'teacher', 'Teacher access required.',403)
+        return import_rubric(text_field(data,'text',12000),data.get('tables'))
+    if path == '/api/preview-rubric':
+        require(user['role'] == 'teacher', 'Teacher access required.',403)
+        rubric = parse_rubric(rubric_input(data))
+        require(not rubric['errors'], ' '.join(rubric['errors']))
+        return {'criteria':rubric['criteria'], 'notes':rubric['notes'],
+                'max_total':sum(c['max'] for c in rubric['criteria'])}
+    if path == '/api/ai-draft':
+        require(user['role'] == 'teacher', 'Teacher access required.',403)
+        sid = data.get('id')
+        with connect() as db:
+            row = get_submission(db,sid)
+            require(not row['published'], 'Published feedback cannot be replaced.',409)
+            require(not row['review'], 'A teacher draft already exists. Continue reviewing it.',409)
+        require(bool(os.environ.get('OPENAI_API_KEY')), 'No API key is configured. You can review this submission manually.',400)
         try:
-            client = _client()
-        except Exception:
-            return ("The app is not configured yet (missing API key). Please tell the presenter.",) + empty
+            from openai import OpenAI
+        except ImportError:
+            raise Problem(400,'Install requirements.txt to enable AI feedback.')
+        with AI_LOCK:
+            today = now()[:10]
+            if AI_USAGE['day'] != today:
+                AI_USAGE.update(day=today,count=0)
+            require(AI_USAGE['count'] < int(os.environ.get('DAILY_REQUEST_LIMIT','200')), 'Daily AI request limit reached.',429)
+            AI_USAGE['count'] += 1
+        rec = grade_answer(row['task'],row['rubric'],row['answer'],OpenAI(timeout=90,max_retries=0),sample_id=str(sid))
+        # Store only the review data, not request payloads or API keys.
+        draft = {k:rec.get(k) for k in ('parsed_result','status','issues','evidence_check')}
+        run_records.clear()
+        with connect() as db:
+            result = db.execute('UPDATE submissions SET draft=? WHERE id=? AND published IS NULL AND review IS NULL',(json.dumps(draft),sid))
+            require(result.rowcount == 1,'Feedback changed while AI was running. Refresh to see the latest version.',409)
+        return {'message':'AI draft ready for teacher review.'}
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if path == '/api/assignments':
+            require(user['role'] == 'teacher','Teacher access required.',403)
+            title = text_field(data,'title',160)
+            task = text_field(data,'task',6000)
+            rubric = rubric_input(data)
+            parsed = parse_rubric(rubric)
+            require(not parsed['errors'], ' '.join(parsed['errors']))
+            due = text_field(data,'due',10)
+            try:
+                datetime.strptime(due,'%Y-%m-%d')
+            except ValueError:
+                raise Problem(400,'Choose a valid due date.')
+            aid = db.execute('INSERT INTO assignments(title,task,rubric,due,created,teacher_id) VALUES (?,?,?,?,?,?)',(title,task,rubric,due,now(),user['id'])).lastrowid
+            kind = 'Assignment published'
+        elif path == '/api/submit':
+            require(user['role'] == 'student','Student access required.',403)
+            aid = data.get('assignment_id')
+            require(db.execute('SELECT id FROM assignments WHERE id=?',(aid,)).fetchone(),'Assignment not found.',404)
+            answer = text_field(data,'answer',MAX_ANSWER_CHARS)
+            reflection = text_field(data,'reflection',4000,False)
+            previous = db.execute('SELECT * FROM submissions WHERE assignment_id=? AND student_id=? ORDER BY attempt DESC LIMIT 1',(aid,user['id'])).fetchone()
+            attempt = 1
+            if previous:
+                require(previous['attempt'] < 2,'Two attempts have already been submitted.',409)
+                require(previous['published'],'Wait for your teacher to publish feedback before submitting a revision.',409)
+                require(bool(reflection),'Describe what you changed in your revision.')
+                require(answer != previous['answer'], 'Your revision is unchanged. Make your changes before submitting.')
+                attempt = 2
+            db.execute('INSERT INTO submissions(assignment_id,student_id,attempt,answer,reflection,created) VALUES (?,?,?,?,?,?)',(aid,user['id'],attempt,answer,reflection,now()))
+            kind = 'Revision submitted' if attempt == 2 else 'First draft submitted'
+        elif path == '/api/correct-review':
+            require(user['role'] == 'teacher','Teacher access required.',403)
+            row=get_submission(db,data.get('id'))
+            require(bool(row['published']), 'Publish the initial review before correcting it.',409)
+            old=json.loads(row['review'])
+            require(data.get('version') == old['updated'], 'This grade changed in another window. Refresh before correcting it.',409)
+            reason=text_field(data,'reason',2000)
+            later=db.execute('SELECT 1 FROM submissions WHERE assignment_id=? AND student_id=? AND attempt>?',
+                             (row['assignment_id'],row['student_id'],row['attempt'])).fetchone()
+            review=validate_review(data,row,db,True,enforce_tasks=not bool(later))
+            if later:
+                require([c['task'] for c in review['criteria']] == [c['task'] for c in old['criteria']],
+                        'A later draft already exists. Keep its original revision tasks unchanged; you can correct scores and feedback.')
+            before={k:v for k,v in old.items() if k not in ('updated','source')}
+            after={k:v for k,v in review.items() if k not in ('updated','source')}
+            require(before != after, 'Change a score or feedback before publishing a correction.')
+            if not db.execute('SELECT 1 FROM review_history WHERE submission_id=?',(row['id'],)).fetchone():
+                db.execute('INSERT INTO review_history(submission_id,version,review,reason,changed_by,changed_at) VALUES (?,1,?,?,?,?)',
+                           (row['id'],row['review'],'Initial publication',user['id'],row['published']))
+            version=db.execute('SELECT max(version) FROM review_history WHERE submission_id=?',(row['id'],)).fetchone()[0]+1
+            db.execute('INSERT INTO review_history(submission_id,version,review,reason,changed_by,changed_at) VALUES (?,?,?,?,?,?)',
+                       (row['id'],version,json.dumps(review),reason,user['id'],review['updated']))
+            db.execute('UPDATE submissions SET review=? WHERE id=?',(json.dumps(review),row['id']))
+            aid=row['assignment_id']
+            kind='Grade correction published'
+        elif path == '/api/review':
+            require(user['role'] == 'teacher','Teacher access required.',403)
+            row = get_submission(db,data.get('id'))
+            require(not row['published'],'This feedback has already been published.',409)
+            current_version = json.loads(row['review'])['updated'] if row['review'] else None
+            require(data.get('version') == current_version,'This review was changed in another window. Refresh before saving.',409)
+            require(type(data.get('publish',False)) == bool,'Invalid publish setting.')
+            review = validate_review(data,row,db,data.get('publish',False))
+            published = now() if data.get('publish') else None
+            db.execute('UPDATE submissions SET review=?,published=? WHERE id=?',(json.dumps(review),published,row['id']))
+            aid = row['assignment_id']
+            if published:
+                db.execute('INSERT INTO review_history(submission_id,version,review,reason,changed_by,changed_at) VALUES (?,1,?,?,?,?)',
+                           (row['id'],json.dumps(review),'Initial publication',user['id'],published))
+            kind = 'Feedback published' if published else 'Review draft saved'
+        else:
+            raise Problem(404,'Unknown action.')
+        db.execute('INSERT INTO activity(actor,kind,assignment_id,created) VALUES (?,?,?,?)',(user['id'],kind,aid,now()))
+    return {'message':kind + '.'}
 
-    results = {it["name"]: {"name": it["name"], "status": "FILE_ERROR", "error": it["error"], "record": None}
-               for it in items if it["error"]}
-    try:
-        if gradable:
-            progress((0, len(gradable)), desc="Grading answers")
-            with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
-                grader = grade_baseline_answer if baseline else grade_answer
-                futures = {pool.submit(grader, task.strip(), rubric_text, it["text"], client, it["name"]): it
-                           for it in gradable}
-                for done, fut in enumerate(as_completed(futures), start=1):
-                    it = futures[fut]
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'RubricCoach/1.0'
+
+    def log_message(self, format, *args):
+        pass
+
+    def send(self, status, body, content_type='application/json; charset=utf-8', cookie=None):
+        if not isinstance(body, bytes):
+            body = json.dumps(body,allow_nan=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type',content_type)
+        self.send_header('Content-Length',str(len(body)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('Referrer-Policy','same-origin')
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        if cookie:
+            self.send_header('Set-Cookie',cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def user(self):
+        cookies = {}
+        for piece in self.headers.get('Cookie','').split(';'):
+            if '=' in piece:
+                k,v = piece.strip().split('=',1)
+                cookies[k] = v
+        token = cookies.get('rc_session','')
+        with SESSION_LOCK:
+            session = SESSIONS.get(token)
+            require(session and session['expires'] > time.time(),'Please sign in to continue.',401)
+            uid = session['id']
+        with connect() as db:
+            return dict(db.execute('SELECT id,name,email,role FROM users WHERE id=?',(uid,)).fetchone())
+
+    def do_GET(self):
+        try:
+            path = urlparse(self.path).path
+            if path == '/api/state':
+                return self.send(200,state(self.user()))
+            if path == '/api/export':
+                user = self.user()
+                require(user['role'] == 'teacher','Teacher access required.',403)
+                data = state(user)
+                out = io.StringIO()
+                writer = csv.writer(out)
+                writer.writerow(['Student','Assignment','Attempt','Total','Maximum','Published at'])
+                lookup = {a['id']:a for a in data['assignments']}
+                for s in data['submissions']:
+                    if s['published']:
+                        a = lookup[s['assignment_id']]
+                        values = [s['student_name'],a['title'],s['attempt'],s['total'],a['max_total'],s['published']]
+                        writer.writerow([("'" + str(v)) if str(v).lstrip().startswith(('=','+','-','@')) else v for v in values])
+                return self.send(200,out.getvalue().encode('utf-8-sig'),'text/csv; charset=utf-8')
+            assets = {'/':('index.html','text/html; charset=utf-8'), '/app.js':('app.js','text/javascript; charset=utf-8'), '/rubric-editor.js':('rubric-editor.js','text/javascript; charset=utf-8'), '/style.css':('style.css','text/css; charset=utf-8')}
+            require(path in assets,'Not found.',404)
+            name,mime = assets[path]
+            self.send(200,(ROOT/'static'/name).read_bytes(),mime)
+        except Problem as e:
+            self.send(e.status,{'error':e.message})
+
+    def do_POST(self):
+        try:
+            origin = self.headers.get('Origin')
+            require(request_origin_allowed(origin, self.headers.get('Host','')),'This request came from another site.',403)
+            require(self.headers.get('Content-Type','').split(';')[0] == 'application/json','Use JSON requests.',415)
+            try:
+                length = int(self.headers.get('Content-Length','0'))
+            except ValueError:
+                raise Problem(400,'Invalid request size.')
+            require(0 < length <= 15*1024*1024,'Request is empty or too large.',413)
+            try:
+                data = json.loads(self.rfile.read(length))
+            except (ValueError,UnicodeDecodeError):
+                raise Problem(400,'Invalid JSON request.')
+            require(isinstance(data,dict),'Invalid request.')
+            path = urlparse(self.path).path
+            if path == '/api/login':
+                email = text_field(data,'email',200).lower()
+                password = text_field(data,'password',300)
+                address = self.client_address[0]
+                with SESSION_LOCK:
+                    cutoff = time.time()-300
+                    tries = [t for t in LOGIN_ATTEMPTS.get(address,[]) if t > cutoff]
+                    require(len(tries) < 25,'Too many attempts. Try again in five minutes.',429)
+                    LOGIN_ATTEMPTS[address] = tries + [time.time()]
+                with connect() as db:
+                    row = db.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
+                require(row and hmac.compare_digest(password_hash(password,row['salt']),row['password']),'Email or password is incorrect.',401)
+                token = secrets.token_urlsafe(32)
+                with SESSION_LOCK:
+                    for stale in [k for k,v in SESSIONS.items() if v['expires'] < time.time()]:
+                        del SESSIONS[stale]
+                    SESSIONS[token] = {'id':row['id'],'expires':time.time()+12*3600}
+                return self.send(200,{'message':'Signed in.'},cookie=session_cookie(token,43200))
+            user = self.user()
+            if path == '/api/logout':
+                with SESSION_LOCK:
+                    for piece in self.headers.get('Cookie','').split(';'):
+                        if piece.strip().startswith('rc_session='):
+                            SESSIONS.pop(piece.strip().split('=',1)[1],None)
+                return self.send(200,{'message':'Signed out.'},cookie=session_cookie('',0))
+            if path == '/api/read-file':
+                filename = text_field(data,'name',200)
+                extension = Path(filename).suffix.lower()
+                require(extension in ('.txt','.md','.docx','.pdf'),'Upload a TXT, MD, DOCX, or text-based PDF file.')
+                try:
+                    raw = base64.b64decode(data.get('content',''),validate=True)
+                except (ValueError,TypeError):
+                    raise Problem(400,'The uploaded file is invalid.')
+                require(len(raw) <= 10*1024*1024,'File must be 10 MB or smaller.')
+                if extension in ('.txt','.md'):
                     try:
-                        rec = fut.result()
-                    except Exception as error:
-                        rec = {"status": "API_ERROR", "issues": [f"Unexpected error ({type(error).__name__})."]}
-                    _log(rec)
-                    results[it["name"]] = {"name": it["name"], "status": rec["status"], "error": None, "record": rec}
-                    progress((done, len(gradable)), desc="Grading answers")
-    finally:
-        if client is not None:
-            client.close()
+                        value = raw.decode('utf-8-sig')
+                    except UnicodeDecodeError:
+                        raise Problem(400,'Save your text file as UTF-8 and try again.')
+                else:
+                    try:
+                        from file_reader import read_document
+                    except ImportError:
+                        raise Problem(400,'Install requirements.txt for Word and PDF uploads. You can paste the text or upload TXT now.')
+                    with tempfile.TemporaryDirectory() as directory:
+                        file = Path(directory)/('upload'+extension)
+                        file.write_bytes(raw)
+                        result = read_document(file)
+                    require(not result['error'],result['error'] or 'Unreadable document.')
+                    value = result['text']
+                value = value.replace('\x00','').strip()
+                require(bool(value),'No text found. Paste the text if your document is scanned.')
+                require(len(value) <= MAX_ANSWER_CHARS,'Document exceeds the 12,000-character limit.')
+                payload={'text':value, 'warnings':[]}
+                if extension in ('.pdf','.docx'):
+                    payload['warnings'].append('Text only was imported. Pictures, charts, diagrams, and handwriting are not assessed. Check the extracted text; your teacher must review other materials separately.')
+                if data.get('purpose')=='rubric':
+                    require(user['role']=='teacher','Teacher access required.',403)
+                    tables=[]
+                    if extension=='.docx':
+                        from docx import Document
+                        document=Document(io.BytesIO(raw))
+                        tables=[[[cell.text.strip() for cell in row.cells] for row in table.rows] for table in document.tables]
+                    try:
+                        payload.update(import_rubric(value,tables))
+                    except RubricError as e:
+                        payload['import_error']=str(e)
+                return self.send(200,payload)
+            self.send(200,mutate(path,data,user))
+        except Problem as e:
+            self.send(e.status,{'error':e.message})
+        except RubricError as e:
+            self.send(400,{'error':str(e)})
+        except (sqlite3.Error,TypeError,KeyError,OverflowError,ValueError):
+            self.send(400,{'error':'The request could not be saved. Refresh and check your inputs.'})
+        except Exception:
+            self.send(500,{'error':'The action could not be completed. Your published feedback has not been replaced.'})
 
-    ordered = [results[it["name"]] for it in items]
-    max_total = sum(c["max"] for c in criteria)
-    summary = []
-    for e in ordered:
-        rec = e.get("record") or {}
-        total = rec.get("total")
-        flags = len(rec.get("issues") or ([e["error"]] if e.get("error") else []))
-        summary.append([e["name"], "—" if total is None else f"{total:g}", max_total,
-                        STATUS_LABELS.get(e["status"], e["status"]), flags])
-    n_ok = sum(e["status"] == "NO_AUTOMATIC_REVIEW_FLAGS" for e in ordered)
-    n_review = sum(e["status"] == "REVIEW_REQUIRED" for e in ordered)
-    n_fail = len(ordered) - n_ok - n_review
-    status = (f"Graded {len(ordered)} answer(s): {n_ok} passed the automatic checks, {n_review} need teacher review, "
-              f"{n_fail} could not be graded. All scores are suggestions; a teacher must review them.")
-    if baseline:
-        status = f"Baseline comparison: {len(ordered)} response(s). Inspect raw output below; scores are not automatically validated or approved."
-    names = [e["name"] for e in ordered]
-    rows, details, shown = _detail(ordered[0], criteria)
-    csv_path = _write_csv(ordered, criteria)
-    state = {"results": ordered, "criteria": criteria}
-    return (status, summary, gr.Dropdown(choices=names, value=names[0]), rows, details, shown, csv_path, state)
 
-
-def show_student(name, state):
-    for e in (state or {}).get("results", []):
-        if e["name"] == name:
-            return _detail(e, state["criteria"])
-    return [], "", {}
-
-
-# ---------- Layout ----------
-with gr.Blocks(title="Rubric Coach | Assessment Assistant") as assessment_demo:
-    results_state = gr.State({"results": [], "criteria": []})
-    gr.Markdown("# Rubric Coach\n### Rubric-based feedback for any short-answer task\n"
-                "Add your task and rubric, upload your students' answers, and get suggested scores, feedback, and the "
-                "student's own words behind each score. **Scores are suggestions; the teacher makes the final decision.** "
-                "Use fictional or de-identified work only.")
-    with gr.Row():
-        code_box = gr.Textbox(label="Access code", type="password", visible=bool(ACCESS_CODE), scale=1)
-        example_pick = gr.Dropdown(choices=list(EXAMPLE_CHOICES), label="Try an example (optional)", value=None, scale=2)
-    status_box = gr.Textbox(label="Status", value="Ready when you are.", interactive=False)
-
-    gr.Markdown("## 1. Task or question")
-    with gr.Row():
-        task_box = gr.Textbox(label="Task", lines=6, max_lines=14, scale=3,
-                              placeholder="Paste the question or assignment, or upload a file →")
-        task_file = gr.File(label="Upload task (.docx, .pdf, .txt)", file_types=SUPPORTED_TYPES, type="filepath", scale=1)
-
-    gr.Markdown("## 2. Rubric")
-    with gr.Row():
-        with gr.Column():
-            raw_rubric_box = gr.Textbox(label="Your rubric, in any format", lines=10, max_lines=24,
-                                        placeholder="Paste your rubric as you normally write it, or upload a file below.")
-            rubric_file = gr.File(label="Upload rubric (.docx, .pdf, .txt)", file_types=SUPPORTED_TYPES, type="filepath")
-            organize_button = gr.Button("Organize rubric (1 API request)")
-        with gr.Column():
-            rubric_box = gr.Textbox(label="Rubric used for grading — check and edit before grading", lines=14, max_lines=28,
-                                    placeholder="## Criterion name | 0, 1, 2\nWhat earns each score…")
-            check_button = gr.Button("Check rubric (free, no API call)")
-            with gr.Accordion("Rubric format", open=False):
-                gr.Markdown(RUBRIC_FORMAT_HELP)
-            rubric_table = gr.Dataframe(headers=["Criterion", "Allowed scores", "Maximum"],
-                                        datatype=["str", "str", "number"], interactive=False)
-
-    gr.Markdown("## 3. Student answers")
-    with gr.Row():
-        answer_files = gr.File(label=f"Upload answers — one student per file (up to {MAX_BATCH}; .docx, .pdf, .txt)",
-                               file_count="multiple", file_types=SUPPORTED_TYPES, type="filepath")
-        pasted_answer = gr.Textbox(label="…or paste a single answer", lines=6, max_lines=14)
-    with gr.Accordion("Project evaluation comparison", open=False):
-        gr.Markdown("For the evaluation study only: compare the exact simpler prompt with the full application. "
-                    "The baseline uses the same model and a 3,600-token ceiling, returns raw feedback, "
-                    "and performs no output validation. Leave this off for normal use.")
-        baseline_mode = gr.Checkbox(label="Use simple prompt baseline for this run", value=False)
-    grade_button = gr.Button("Grade all answers", variant="primary")
-    gr.Markdown("Each answer is one API request. Grading several answers can take a minute or more.")
-
-    gr.Markdown("## 4. Results")
-    summary_table = gr.Dataframe(headers=["Answer file", "Suggested total", "Maximum", "Status", "Flags"],
-                                 datatype=["str", "str", "number", "str", "number"], interactive=False)
-    download = gr.File(label="Download all results (CSV, opens in Excel)", interactive=False)
-    student_pick = gr.Dropdown(choices=[], label="View one student's feedback", value=None)
-    with gr.Row():
-        score_table = gr.Dataframe(headers=["Criterion", "AI draft score (unapproved)", "Maximum", "Evidence check"],
-                                   datatype=["str", "str", "number", "str"], interactive=False)
-        feedback_box = gr.Textbox(label="Feedback and evidence", lines=16, interactive=False)
-    with gr.Accordion("Inspect this response (run record)", open=False):
-        evidence_box = gr.JSON(label="Run record — contains no API key")
-    gr.Markdown("Educational prototype · Zijia Luo · EDUC 6192 Course Project\n\n"
-                "Automatic checks confirm the response format, that every score is an allowed value for its criterion, "
-                "and that each quoted piece of evidence really appears in the student's answer. "
-                "They do not prove the assessment is correct. A flagged total is withheld. "
-                "Privacy screening catches common identifiers only; remove all identifying information yourself.")
-
-    example_pick.change(load_example, inputs=[example_pick, task_box, raw_rubric_box, rubric_box, answer_files, pasted_answer],
-                        outputs=[task_box, raw_rubric_box, rubric_box, answer_files, pasted_answer], api_name=False)
-    task_file.upload(load_task_file, inputs=[task_file, task_box], outputs=[task_box, status_box], api_name=False)
-    rubric_file.upload(load_rubric_file, inputs=[rubric_file, raw_rubric_box], outputs=[raw_rubric_box, status_box], api_name=False)
-    organize_button.click(organize_click, inputs=[raw_rubric_box, task_box, rubric_box, code_box],
-                          outputs=[rubric_box, status_box, rubric_table], concurrency_limit=1, api_name=False)
-    check_button.click(preview_rubric, inputs=rubric_box, outputs=[status_box, rubric_table], api_name=False)
-    grade_button.click(grade_all, inputs=[task_box, rubric_box, answer_files, pasted_answer, code_box, baseline_mode],
-                       outputs=[status_box, summary_table, student_pick, score_table, feedback_box, evidence_box,
-                                download, results_state],
-                       concurrency_limit=1, api_name=False)
-    student_pick.change(show_student, inputs=[student_pick, results_state],
-                        outputs=[score_table, feedback_box, evidence_box], api_name=False)
-assessment_demo.queue(max_size=20)
-
-if __name__ == "__main__":
-    assessment_demo.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", "7860")), show_error=False)
+if __name__ == '__main__':
+    init_db()
+    host = os.environ.get('HOST','127.0.0.1')
+    port = int(os.environ.get('PORT','7862'))
+    server = ThreadingHTTPServer((host,port),Handler)
+    print(f'Rubric Coach is ready at http://{host}:{port}',flush=True)
+    print('Local classroom prototype. Demo password: learn-together (unless DEMO_PASSWORD is set).',flush=True)
+    if '--open-browser' in sys.argv:
+        import webbrowser
+        threading.Timer(0.5, lambda: webbrowser.open(f'http://127.0.0.1:{port}')).start()
+    if '--dev-reload' in sys.argv:
+        def watch_local_source():
+            watched=[ROOT/'app.py',ROOT/'rubric_editor.py']
+            baseline=[p.stat().st_mtime_ns for p in watched]
+            while True:
+                time.sleep(1)
+                try:
+                    changed=[p.stat().st_mtime_ns for p in watched] != baseline
+                except OSError:
+                    continue
+                if changed:
+                    # Local development only. Saved classroom records remain in SQLite.
+                    os.execv(sys.executable,[sys.executable]+[arg for arg in sys.argv if arg!='--open-browser'])
+        threading.Thread(target=watch_local_source,daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.server_close()
